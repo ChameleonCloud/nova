@@ -585,6 +585,24 @@ class BaseTestCase(test.NoDBTestCase):
 
         return ptree
 
+    def _setup_subtree(self, compute, ptree):
+        """Set up a ProviderSubTree a compute node root, and mock the
+        ReportClient's get_provider_subtree_and_ensure_root() to return
+        it.
+        """
+        subtree = provider_tree.ProviderSubTree(compute.uuid)
+        found = ptree._find_with_lock(compute.uuid)
+        new_root = copy.deepcopy(found)
+        subtree.roots_by_uuid[new_root.uuid] = new_root
+        subtree.roots_by_name[new_root.name] = new_root
+        subtree.update_traits = mock.Mock()
+
+        rc_mock = self.rt.reportclient
+        gpstaer_mock = rc_mock.get_provider_subtree_and_ensure_root
+        gpstaer_mock.return_value = subtree
+
+        return subtree
+
 
 class TestUpdateAvailableResources(BaseTestCase):
 
@@ -1708,13 +1726,14 @@ class TestUpdateComputeNode(BaseTestCase):
         new_compute = orig_compute.obj_clone()
 
         ptree = self._setup_ptree(orig_compute)
+        subtree = self._setup_subtree(orig_compute, ptree)
 
         self.rt._update(mock.sentinel.ctx, new_compute)
         self.driver_mock.capabilities_as_traits.assert_called_once()
         # We always decorate with COMPUTE_NODE
         exp_traits = {mock.sentinel.trait, os_traits.COMPUTE_NODE}
         # Can't predict the order of the traits list, so use ItemsMatcher
-        ptree.update_traits.assert_called_once_with(
+        subtree.update_traits.assert_called_once_with(
             new_compute.hypervisor_hostname, utils.ItemsMatcher(exp_traits))
         mock_sync_disabled.assert_called_once_with(
             mock.sentinel.ctx, exp_traits)
@@ -1775,19 +1794,21 @@ class TestUpdateComputeNode(BaseTestCase):
         new_compute.local_gb = 210000
 
         ptree = self._setup_ptree(orig_compute)
+        subtree = self._setup_subtree(orig_compute, ptree)
 
         self.rt._update(mock.sentinel.ctx, new_compute)
 
         save_mock.assert_called_once_with()
-        gptaer_mock = self.rt.reportclient.get_provider_tree_and_ensure_root
-        gptaer_mock.assert_called_once_with(
+        gpstaer_mock = \
+            self.rt.reportclient.get_provider_subtree_and_ensure_root
+        gpstaer_mock.assert_called_once_with(
             mock.sentinel.ctx, new_compute.uuid,
             name=new_compute.hypervisor_hostname)
         self.driver_mock.update_provider_tree.assert_called_once_with(
-            ptree, new_compute.hypervisor_hostname)
+            subtree, new_compute.hypervisor_hostname)
         self.rt.reportclient.update_from_provider_tree.assert_called_once_with(
-            mock.sentinel.ctx, ptree, allocations=None)
-        ptree.update_traits.assert_called_once_with(
+            mock.sentinel.ctx, subtree, allocations=None)
+        subtree.update_traits.assert_called_once_with(
             new_compute.hypervisor_hostname,
             [os_traits.COMPUTE_NODE]
         )
@@ -1800,7 +1821,7 @@ class TestUpdateComputeNode(BaseTestCase):
         exp_inv[orc.MEMORY_MB]['reserved'] = 512
         # 1024MB in GB
         exp_inv[orc.DISK_GB]['reserved'] = 1
-        self.assertEqual(exp_inv, ptree.data(new_compute.uuid).inventory)
+        self.assertEqual(exp_inv, subtree.data(new_compute.uuid).inventory)
         mock_sync_disabled.assert_called_once()
 
     @ddt.data(
@@ -1887,6 +1908,7 @@ class TestUpdateComputeNode(BaseTestCase):
         compute_obj = _COMPUTE_NODE_FIXTURES[0].obj_clone()
         self._setup_rt()
         ptree = self._setup_ptree(compute_obj)
+        subtree = self._setup_subtree(compute_obj, ptree)
         # simulate that pci reporting did not touch allocations
         mock_update_provider_tree_for_pci.return_value = False
 
@@ -1897,14 +1919,15 @@ class TestUpdateComputeNode(BaseTestCase):
         mock_get_allocs.assert_called_once_with(
             mock.sentinel.ctx, compute_obj.hypervisor_hostname)
         mock_update_provider_tree_for_pci.assert_called_once_with(
-            ptree,
+            subtree,
             compute_obj.hypervisor_hostname,
             self.rt.pci_tracker,
             mock_get_allocs.return_value,
             [],
         )
         upt = self.rt.reportclient.update_from_provider_tree
-        upt.assert_called_once_with(mock.sentinel.ctx, ptree, allocations=None)
+        upt.assert_called_once_with(mock.sentinel.ctx, subtree,
+                                    allocations=None)
 
     @mock.patch(
         'nova.compute.resource_tracker.ResourceTracker.'
@@ -1927,6 +1950,7 @@ class TestUpdateComputeNode(BaseTestCase):
         compute_obj = _COMPUTE_NODE_FIXTURES[0].obj_clone()
         self._setup_rt()
         ptree = self._setup_ptree(compute_obj)
+        subtree = self._setup_subtree(compute_obj, ptree)
         # simulate that pci reporting changed some allocations
         mock_update_provider_tree_for_pci.return_value = True
 
@@ -1937,7 +1961,7 @@ class TestUpdateComputeNode(BaseTestCase):
         mock_get_allocs.assert_called_once_with(
             mock.sentinel.ctx, compute_obj.hypervisor_hostname)
         mock_update_provider_tree_for_pci.assert_called_once_with(
-            ptree,
+            subtree,
             compute_obj.hypervisor_hostname,
             self.rt.pci_tracker,
             mock_get_allocs.return_value,
@@ -1945,7 +1969,8 @@ class TestUpdateComputeNode(BaseTestCase):
         )
         upt = self.rt.reportclient.update_from_provider_tree
         upt.assert_called_once_with(
-            mock.sentinel.ctx, ptree, allocations=mock_get_allocs.return_value)
+            mock.sentinel.ctx, subtree,
+            allocations=mock_get_allocs.return_value)
 
     @ddt.data(True, False)
     @mock.patch(
@@ -1971,6 +1996,7 @@ class TestUpdateComputeNode(BaseTestCase):
         compute_obj = _COMPUTE_NODE_FIXTURES[0].obj_clone()
         self._setup_rt()
         ptree = self._setup_ptree(compute_obj)
+        subtree = self._setup_subtree(compute_obj, ptree)
         # simulate that the driver requests reshape
         self.driver_mock.update_provider_tree.side_effect = [
             exc.ReshapeNeeded, None]
@@ -1983,7 +2009,7 @@ class TestUpdateComputeNode(BaseTestCase):
         mock_get_allocs.assert_called_once_with(
             mock.sentinel.ctx, compute_obj.hypervisor_hostname)
         mock_update_provider_tree_for_pci.assert_called_once_with(
-            ptree,
+            subtree,
             compute_obj.hypervisor_hostname,
             self.rt.pci_tracker,
             mock_get_allocs.return_value,
@@ -1991,7 +2017,9 @@ class TestUpdateComputeNode(BaseTestCase):
         )
         upt = self.rt.reportclient.update_from_provider_tree
         upt.assert_called_once_with(
-            mock.sentinel.ctx, ptree, allocations=mock_get_allocs.return_value)
+            mock.sentinel.ctx,
+            subtree,
+            allocations=mock_get_allocs.return_value)
 
     @mock.patch(
         'nova.compute.resource_tracker.ResourceTracker.'
@@ -2014,6 +2042,7 @@ class TestUpdateComputeNode(BaseTestCase):
         compute_obj = _COMPUTE_NODE_FIXTURES[0].obj_clone()
         self._setup_rt()
         ptree = self._setup_ptree(compute_obj)
+        subtree = self._setup_subtree(compute_obj, ptree)
         # simulate that pci reporting did not touch allocations
         mock_update_provider_tree_for_pci.return_value = False
         self.rt.tracked_migrations = {
@@ -2044,14 +2073,15 @@ class TestUpdateComputeNode(BaseTestCase):
         mock_get_allocs.assert_called_once_with(
             mock.sentinel.ctx, compute_obj.hypervisor_hostname)
         mock_update_provider_tree_for_pci.assert_called_once_with(
-            ptree,
+            subtree,
             compute_obj.hypervisor_hostname,
             self.rt.pci_tracker,
             mock_get_allocs.return_value,
             [uuids.inst1],
         )
         upt = self.rt.reportclient.update_from_provider_tree
-        upt.assert_called_once_with(mock.sentinel.ctx, ptree, allocations=None)
+        upt.assert_called_once_with(mock.sentinel.ctx, subtree,
+                                    allocations=None)
 
     @mock.patch(
         'nova.compute.resource_tracker.ResourceTracker.'
@@ -2860,6 +2890,7 @@ class TestResize(BaseTestCase):
         self._setup_rt(virt_resources=virt_resources)
         cn = _COMPUTE_NODE_FIXTURES[0].obj_clone()
         self.rt.provider_tree = self._setup_ptree(cn)
+        self._setup_subtree(cn, self.rt.provider_tree)
 
         # not using mock.sentinel.ctx because resize_claim calls #elevated
         ctx = mock.MagicMock()
@@ -4671,3 +4702,192 @@ class TestCleanComputeNodeCache(BaseTestCase):
 
         mock_remove.assert_called_once_with(invalid_nodename)
         mock_invalidate.assert_called_once_with(invalid_nodename)
+
+
+class TestReleaseLeakedMoveClaims(BaseTestCase):
+    """Tests for ResourceTracker._release_leaked_move_claims().
+
+    See bug https://bugs.launchpad.net/nova/+bug/2166786
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._setup_rt()
+        # By default the RT tracks nothing as an in-progress incoming
+        # migration.
+        self.rt.tracked_migrations = {}
+        # Set up a PCI tracker that reports the instance as having leaked
+        # allocations by default. Individual tests override this.
+        self.pci_tracker = mock.Mock(spec_set=[
+            'allocations', 'claims', 'free_instance'])
+        self.pci_tracker.allocations = {uuids.instance: mock.sentinel.devs}
+        self.pci_tracker.claims = {}
+        self.rt.pci_tracker = self.pci_tracker
+
+    def _migration(self, **kwargs):
+        instance = objects.Instance(uuid=uuids.instance)
+        values = dict(
+            uuid=uuids.migration,
+            instance_uuid=uuids.instance,
+            instance=instance,
+            source_compute='other-host',
+            source_node='other-node',
+            dest_compute=_HOSTNAME,
+            dest_node=_NODENAME,
+            status='error',
+        )
+        values.update(kwargs)
+        return objects.Migration(context=mock.sentinel.ctx, **values)
+
+    def _release(self, migrations, instance_by_uuid=None):
+        self.rt._release_leaked_move_claims(
+            mock.sentinel.ctx, migrations,
+            instance_by_uuid if instance_by_uuid is not None else {},
+            _NODENAME)
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_leaked_allocation_released(self, mock_save):
+        migration = self._migration()
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_called_once_with(
+            mock.sentinel.ctx, migration.instance)
+
+        self.assertEqual('failed', migration.status)
+        mock_save.assert_called_once_with()
+        self.assertIn(
+            'Releasing a move claim leaked on this host',
+            self.stdlog.logger.output)
+
+        # The migration is marked as 'failed' so it is not re-examined on the
+        # next periodic run.
+        self.pci_tracker.reset_mock()
+        mock_save.reset_mock()
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_not_called()
+        mock_save.assert_not_called()
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_leaked_claim_released(self, mock_save):
+        # The leak may be recorded in pci_tracker.claims rather than
+        # allocations.
+        self.pci_tracker.allocations = {}
+        self.pci_tracker.claims = {uuids.instance: mock.sentinel.devs}
+        migration = self._migration()
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_called_once_with(
+            mock.sentinel.ctx, migration.instance)
+        self.assertEqual('failed', migration.status)
+        mock_save.assert_called_once_with()
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_migration_to_other_dest_ignored(self, mock_save):
+        # A migration where this node is not the destination is left alone.
+        migration = self._migration(
+            dest_compute='other-host', dest_node='other-node')
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_not_called()
+        mock_save.assert_not_called()
+        self.assertEqual('error', migration.status)
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_migration_to_other_node_on_same_host_ignored(self, mock_save):
+        # Same host but a different node is not our destination.
+        migration = self._migration(dest_node='other-node')
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_not_called()
+        mock_save.assert_not_called()
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_non_error_migration_ignored(self, mock_save):
+        # In-progress (or otherwise non-error) migrations are handled by the
+        # normal tracked_migrations accounting and must not be touched here.
+        for status in ('pre-migrating', 'migrating', 'finished', 'confirmed',
+                       'reverted', 'failed', 'done'):
+            self.pci_tracker.free_instance.reset_mock()
+            migration = self._migration(status=status)
+
+            self._release([migration])
+
+            self.pci_tracker.free_instance.assert_not_called()
+            mock_save.assert_not_called()
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_instance_present_on_this_node_ignored(self, mock_save):
+        # If the instance is actually running here the claim is legitimate.
+        migration = self._migration()
+
+        self._release(
+            [migration],
+            instance_by_uuid={uuids.instance: migration.instance})
+
+        self.pci_tracker.free_instance.assert_not_called()
+        mock_save.assert_not_called()
+        self.assertEqual('error', migration.status)
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_tracked_migration_ignored(self, mock_save):
+        # A migration accounted for as an in-progress incoming migration is
+        # not leaked.
+        migration = self._migration()
+        self.rt.tracked_migrations = {uuids.instance: migration}
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_not_called()
+        mock_save.assert_not_called()
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_no_pci_tracker_ignored(self, mock_save):
+        self.rt.pci_tracker = None
+        migration = self._migration()
+
+        # Should not raise even though there is no pci_tracker to consult.
+        self._release([migration])
+
+        mock_save.assert_not_called()
+        self.assertEqual('error', migration.status)
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_nothing_claimed_for_instance_ignored(self, mock_save):
+        # The instance has no PCI allocation or claim on this node, so there
+        # is nothing leaked to heal.
+        self.pci_tracker.allocations = {}
+        self.pci_tracker.claims = {}
+        migration = self._migration()
+
+        self._release([migration])
+
+        self.pci_tracker.free_instance.assert_not_called()
+        mock_save.assert_not_called()
+        self.assertEqual('error', migration.status)
+
+    @mock.patch('nova.objects.migration.Migration.save')
+    def test_only_leaked_migration_released(self, mock_save):
+        # A mix of migrations: only the genuinely leaked one is healed.
+        leaked = self._migration()
+        # A migration for an instance that is still running here.
+        present_uuid = uuids.instance2
+        present = self._migration(
+            uuid=uuids.migration2, instance_uuid=present_uuid)
+        present.instance = objects.Instance(uuid=present_uuid)
+        self.pci_tracker.allocations[present_uuid] = mock.sentinel.devs2
+
+        self._release(
+            [leaked, present],
+            instance_by_uuid={present_uuid: present.instance})
+
+        self.pci_tracker.free_instance.assert_called_once_with(
+            mock.sentinel.ctx, leaked.instance)
+        self.assertEqual('failed', leaked.status)
+        self.assertEqual('error', present.status)
+        mock_save.assert_called_once_with()
